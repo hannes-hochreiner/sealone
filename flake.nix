@@ -2,81 +2,85 @@
   description = "A flake for SealOne";
 
   inputs = {
-    nixpkgs.url = github:NixOS/nixpkgs/nixos-23.11;
+    # SealOne is a closed-source binary that needs gtk2, which nixpkgs is
+    # removing (broken on 26.11, gone before 27.05). The package therefore
+    # always builds against this pin. The input is deliberately not called
+    # "nixpkgs" so that consumers' `inputs.nixpkgs.follows = "nixpkgs"` does
+    # not replace it with a nixpkgs that no longer ships a working gtk2.
+    nixpkgs-sealone.url = "github:NixOS/nixpkgs/nixos-25.11";
   };
 
-  outputs = { self, nixpkgs, ... }: let 
+  outputs = { self, nixpkgs-sealone, ... }: let
     system = "x86_64-linux";
-  in {
+    pkgs = nixpkgs-sealone.legacyPackages.${system};
+
     # See flatpak for comparison
     # https://github.com/flathub/com.seal_one.SealOne/tree/master
-    defaultPackage.x86_64-linux =
-      with import nixpkgs {
-        inherit system;
-        # system = "x86_64-linux";
-      };
+    sealoneDrv = { stdenv, fetchurl, autoPatchelfHook, gtk2-x11 }:
       stdenv.mkDerivation {
-        name = "sealone-1.0.0";
+        pname = "sealone";
+        version = "1.1.1";
         src = fetchurl {
           url = "https://seal-one.com/downloads/SOInstLin.sh";
           hash = "sha256-QGRp4kv1I6r3sqHht9aBtU6BTdPjZcM/5bPiX8SR6Cs=";
         };
 
-        # Unpack archive
         unpackPhase = ''
           tail -n +4 "$src" | tar --no-same-owner -xzf -
           sourceRoot="SealOne"
         '';
 
-        # inherit src;
+        nativeBuildInputs = [ autoPatchelfHook ];
+        buildInputs = [ gtk2-x11 ];
 
-        # Required for compilation
-        nativeBuildInputs = [
-          autoPatchelfHook # Automatically setup the loader, and do the magic
-        ];
-
-        # Required at running time
-        buildInputs = [
-          gtk2-x11
-        ];
-
-        # Extract and copy executable in $out/bin
         installPhase = ''
           mkdir -p $out/bin
           cp -a x64/. $out/bin/
         '';
+
+        meta.platforms = [ "x86_64-linux" ];
       };
-    nixosModules.default = { config, lib, nixpkgs, ... } : 
-      with lib;
+  in {
+    packages.${system} = rec {
+      sealone = pkgs.callPackage sealoneDrv { };
+      default = sealone;
+    };
+
+    nixosModules.default = { config, lib, pkgs, ... }:
       let
         cfg = config.hochreiner.services.sealone;
-        pkgs = import nixpkgs {
-          inherit system;
-          # system = "x86_64-linux";
-        };
+        args = lib.concatStringsSep " " (
+          lib.optional cfg.rotate "--rotate-display"
+          ++ lib.optional cfg.zoom "--toggle-display-zoom"
+        );
       in {
         options.hochreiner.services.sealone = {
-          enable = mkEnableOption "Enables the SealOne service";
-          rotate = mkOption {
-            type = types.bool;
-            default = false;
-            example = true;
-            description = lib.mdDoc "Rotate the display";
+          enable = lib.mkEnableOption "the SealOne service";
+          package = lib.mkOption {
+            type = lib.types.package;
+            default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            defaultText = lib.literalExpression "inputs.sealone.packages.<system>.default";
+            description = "The SealOne package to use.";
           };
-          zoom = mkOption {
-            type = types.bool;
+          rotate = lib.mkOption {
+            type = lib.types.bool;
             default = false;
             example = true;
-            description = lib.mdDoc "Zoom the display";
+            description = "Rotate the display";
+          };
+          zoom = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            example = true;
+            description = "Zoom the display";
           };
         };
-  
-        config = mkIf cfg.enable {
+
+        config = lib.mkIf cfg.enable {
           systemd.user.services."hochreiner.sealone" = {
-            serviceConfig = let pkg = self.defaultPackage.x86_64-linux; in {
+            serviceConfig = {
               Type = "exec";
-              ExecStart = "${pkg}/bin/SealOne --nogui";
-              # DynamicUser = true;
+              ExecStart = "${cfg.package}/bin/SealOne --nogui";
             };
             unitConfig = {
               Wants = "hochreiner.sealone_gui.service";
@@ -85,41 +89,28 @@
             };
           };
           systemd.user.services."hochreiner.sealone_gui" = {
-            serviceConfig = let pkg = self.defaultPackage.x86_64-linux; in {
+            serviceConfig = {
               Type = "oneshot";
               ExecStartPre = "/run/current-system/sw/bin/sleep 2";
+              # Run twice, as before
               ExecStart = [
-                "${pkg}/bin/SealOne ${if cfg.rotate then "--rotate-display" else ""} ${if cfg.zoom then "--toggle-display-zoom" else ""}"
-                "${pkg}/bin/SealOne ${if cfg.rotate then "--rotate-display" else ""} ${if cfg.zoom then "--toggle-display-zoom" else ""}"
+                "${cfg.package}/bin/SealOne ${args}"
+                "${cfg.package}/bin/SealOne ${args}"
               ];
               SuccessExitStatus = "1";
-              # Environment = "DISPLAY=:1 WAYLAND_DISPLAY=wayland-0";
-              # DynamicUser = true;
             };
-            unitConfig = {
-              After = "hochreiner.sealone.service";
-            };
+            unitConfig.After = "hochreiner.sealone.service";
           };
           boot.kernelModules = [ "sg" ];
-            # SUBSYSTEMS=="usb", ACTION=="add", ATTRS{idVendor}=="219c", ATTRS{idProduct}=="0010", MODE:="0666", RUN+="${pkgs.systemd}/bin/systemctl --user start hochreiner.sealone.service"
-            # SUBSYSTEMS=="usb", ACTION=="remove", ATTRS{idVendor}=="219c", ATTRS{idProduct}=="0010", MODE:="0666", RUN+="${pkgs.systemd}/bin/systemctl --user stop hochreiner.sealone.service"
           services.udev.extraRules = ''
             SUBSYSTEMS=="usb", ACTION=="add", ATTRS{idVendor}=="219c", ATTRS{idProduct}=="0010", MODE:="0666", SYMLINK+="sealone", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="hochreiner.sealone.service"
           '';
-        };      
+        };
       };
-    devShells."${system}".default = let
-      pkgs = import nixpkgs {
-        inherit system;
-      };
-    in pkgs.mkShell {
-      packages = with pkgs; [
-        yazi
-        nushell
-        helix
-        zellij
-      ];
-      shellHook = '' 
+
+    devShells.${system}.default = pkgs.mkShell {
+      packages = with pkgs; [ yazi nushell helix zellij ];
+      shellHook = ''
         zellij --layout zellij.kdl
       '';
     };

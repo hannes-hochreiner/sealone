@@ -1,6 +1,6 @@
 SPDXVersion: SPDX-2.1
 DataLicense: CC0-1.0
-PackageName: Foo
+PackageName: SealOne
 PackageOriginator: Hannes Hochreiner
 PackageHomePage: https://github.com/hannes-hochreiner/sealone
 PackageLicenseDeclared: MIT
